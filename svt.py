@@ -97,6 +97,76 @@ def svt_numba3(output, input, lamda, blk_shape, blk_strides, block_iter, num_enc
 
     return output
 
+
+@nb.jit(nopython=True, cache=True, parallel=True)  # pragma: no cover
+def svt_numba3_update_threshold(input, blk_shape, blk_strides, num_encodes):
+
+    bz = input.shape[1] // blk_strides[0]
+    by = input.shape[2] // blk_strides[1]
+    bx = input.shape[3] // blk_strides[2]
+
+    Sz = int(input.shape[1])
+    Sy = int(input.shape[2])
+    Sx = int(input.shape[3])
+
+    num_frames = int(input.shape[0] / num_encodes)
+    bmat_shape = (
+        num_encodes * blk_shape[0] * blk_shape[1] * blk_shape[2],
+        num_frames,
+    )
+
+    blocks_singular_value_array = np.zeros(bz * by * bx, np.float32)
+
+    for nz in nb.prange(bz):
+        sz = nz * blk_strides[0]
+        ez = sz + blk_shape[0]
+
+        for ny in nb.prange(by):
+            sy = ny * blk_strides[1]
+            ey = sy + blk_shape[1]
+
+            for nx in range(bx):
+                sx = nx * blk_strides[2]
+                ex = sx + blk_shape[2]
+
+                block = np.zeros(bmat_shape, input.dtype)
+
+                # Grab a 3D block
+                for tframe in range(num_frames):
+                    count = 0
+                    for encode in range(num_encodes):
+                        store_pos = int(tframe * num_encodes + encode)
+                        for k in range(sz, ez):
+                            for j in range(sy, ey):
+                                for i in range(sx, ex):
+                                    block[count, tframe] = input[
+                                        store_pos, k % Sz, j % Sy, i % Sx
+                                    ]
+                                    count += 1
+
+                # Perform SVD
+                u, s, vh = np.linalg.svd(block, full_matrices=False)
+
+                # Store the first singular value
+                blocks_index = nz * (by * bx) + ny * bx + nx
+                blocks_singular_value_array[blocks_index] = s[0]
+
+    # Filter out non-zero values, sort, and select the median value
+    blocks_singular_value_array = blocks_singular_value_array[
+        blocks_singular_value_array != 0
+    ]
+    blocks_singular_value_array.sort()
+
+    # Use median as the threshold
+    stat_index = int((50 / 100) * len(blocks_singular_value_array))
+    singular_value = blocks_singular_value_array[stat_index]
+
+    # Alternative: Use max instead of median
+    # singular_value = blocks_singular_value_array[-1]
+
+    return singular_value
+
+
 @nb.jit(nopython=True, cache=True, parallel=True)  # pragma: no cover
 def svt_numba2(output, input, lamda, blk_shape, blk_strides, block_iter, num_encodes):
 
@@ -179,8 +249,9 @@ def svt_numba2(output, input, lamda, blk_shape, blk_strides, block_iter, num_enc
 
 class SingularValueThresholdingNumba(sp.prox.Prox):
 
-    def __init__(self, ishape, frames, num_encodes, lamda=None, block_size=8, block_stride=8, axis=0, block_iter=4, batched_iter=0):
+    def __init__(self, ishape, frames, num_encodes, lamda=None, block_size=8, block_stride=8, axis=0, block_iter=4, batched_iter=0, adaptiveThreshold=False):
 
+        self.adaptiveThreshold = adaptiveThreshold
         self.frames = frames
         self.num_encodes = num_encodes
         self.total_images = frames * num_encodes
@@ -226,9 +297,33 @@ class SingularValueThresholdingNumba(sp.prox.Prox):
         output = np.zeros_like(input)
         # noticed block_shape is define differently in the numba svt.
         bthresh = float(self.lamda*alpha * np.sqrt(self.num_encodes*np.prod(self.block_shape)))
-        print(f'Numba {bthresh}')
+        # print(f'Numba {bthresh}')
         if len(self.block_size) == 3:
-            output = svt_numba3(output, input, bthresh, tuple(self.block_shape), tuple(self.block_stride), self.block_iter, self.num_encodes)
+            if self.adaptiveThreshold:
+                print('self.adaptiveThreshold is True, using adaptive thresholding', flush=True)
+                bthresh = float(self.lamda * alpha)
+                update_th = svt_numba3_update_threshold(
+                    input,
+                    tuple(self.block_shape),
+                    tuple(self.block_stride),
+                    self.num_encodes,
+                )
+                update_bthresh = bthresh * update_th
+                print(
+                    f'bthresh {bthresh}, update {update_th} and updated bthresh {update_bthresh}',
+                    flush=True,
+                )
+                output = svt_numba3(
+                    output,
+                    input,
+                    update_bthresh,
+                    tuple(self.block_shape),
+                    tuple(self.block_stride),
+                    self.block_iter,
+                    self.num_encodes,
+                )
+            else:
+                output = svt_numba3(output, input, bthresh, tuple(self.block_shape), tuple(self.block_stride), self.block_iter, self.num_encodes)
         elif len(self.block_size) ==2:
             output = svt_numba2(output, input, bthresh, tuple(self.block_shape), tuple(self.block_stride),
                                 self.block_iter, self.num_encodes)
@@ -239,7 +334,7 @@ class SingularValueThresholdingNumba(sp.prox.Prox):
         output = sp.to_device(output, initial_device)
         output = initial_device.xp.reshape(output, self.old_shape)
 
-        print(f'SVT took {time.time() - t}')
+        # print(f'SVT took {time.time() - t}')
 
         return output
 
